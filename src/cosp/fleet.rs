@@ -4221,7 +4221,7 @@ mod tests {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT vram_reserved FROM fleet_workers WHERE worker_id='nuc-140t'",
+                "SELECT vram_reserved FROM fleet_workers WHERE worker_id='worker-igpu'",
                 [],
                 |r| r.get(0),
             )
