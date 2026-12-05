@@ -1,0 +1,33 @@
+name: Benchmark Receipt
+description: Share reproducible GPU/CPU fleet routing or worker throughput benchmark results
+labels: ["benchmark"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Diffuser version / commit
+      placeholder: "v0.3.0 or git commit SHA"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Fleet hardware and OS
+      placeholder: "GPU models, VRAM, CPU, OS/driver versions"
+    validations:
+      required: true
+  - type: textarea
+    id: workload
+    attributes:
+      label: Workload and capability
+      description: Capability ID, concurrency, model or render workload, and dispatch parameters.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured results
+      description: Throughput, queue/dispatch latency (p50/p95/p99), VRAM headroom, power/thermals, and error rate.
+    validations:
+      required: true

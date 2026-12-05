@@ -2,6 +2,12 @@
 
 Notable changes to Diffuser are recorded here.
 
+## [Unreleased]
+
+### Added
+
+- Community and repository health files: `CONTRIBUTING.md`, root `SECURITY.md`, GitHub issue templates (`bug_report.yml`, `feature_request.yml`, `benchmark_receipt.yml`), and pull request template.
+
 ## [0.3.0] - 2026-12-05
 
 ### Added
