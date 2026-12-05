@@ -4112,7 +4112,7 @@ mod tests {
                 ("operator-drained", 14000),
                 ("worker-gpu-b", 12000),
                 ("worker-gpu-c", 8000),
-                ("cloud-gpu", 24000),
+                ("runpod-gpu", 24000),
             ],
         );
         set_worker_accepting_inner(&state, "worker-gpu-a", false).unwrap();
@@ -4142,7 +4142,7 @@ mod tests {
         routing_telemetry(&state, "worker-gpu-c", Some(8000), Some(95));
         assert_eq!(
             routing_job(&state, &auth, "cloud", base).worker_id,
-            "cloud-gpu"
+            "runpod-gpu"
         );
         drop(state);
         fs::remove_dir_all(root).unwrap();
@@ -4156,7 +4156,7 @@ mod tests {
                 ("worker-gpu-b", 12000),
                 ("worker-gpu-c", 8000),
                 ("worker-igpu", 16000),
-                ("cloud-gpu", 24000),
+                ("runpod-gpu", 24000),
             ],
         );
         routing_telemetry(&state, "worker-gpu-b", Some(2000), Some(0));
@@ -4192,7 +4192,7 @@ mod tests {
         routing_telemetry(&state, "worker-igpu", Some(16000), Some(0));
         assert_eq!(
             routing_job(&state, &auth, "cloud", req.clone()).worker_id,
-            "cloud-gpu"
+            "runpod-gpu"
         );
         let mut limited = auth.clone();
         limited.max_vram_bytes = 9999 * VRAM_MIB;
