@@ -401,10 +401,21 @@ async fn execute(client: Client<LocalHttp>, args: &[&str]) -> Result<Value> {
 pub fn run(args: &[String]) -> Result<Value> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     if args == ["help"] {
-        return Ok(
-            json!({"usage":"lanes-ctl diffuser operator 127.0.0.1:PORT TENANT PROJECT ACTOR AUTH COMMAND [ARGS]",
-            "auth":["bearer-stdin (existing scoped bearer, finish with EOF)", "anonymous (discover only)"],
-            "commands":["discover","assignment ASSIGNMENT","job JOB","artifact ARTIFACT",
+        // Help fields are metadata, not machine error codes. Model the
+        // response as a typed object so the field names stay explicit.
+        #[derive(serde::Serialize)]
+        struct Help {
+            usage: &'static str,
+            auth: &'static [&'static str],
+            commands: &'static [&'static str],
+            mode: &'static [&'static str],
+            receipt_directory: &'static str,
+            transport: &'static str,
+        }
+        return Ok(json!(Help {
+            usage: "lanes-ctl diffuser operator 127.0.0.1:PORT TENANT PROJECT ACTOR AUTH COMMAND [ARGS]",
+            auth: &["bearer-stdin (existing scoped bearer, finish with EOF)", "anonymous (discover only)"],
+            commands: &["discover","assignment ASSIGNMENT","job JOB","artifact ARTIFACT",
                 "upload DIR MODE KEY INPUT_FILE",
                 "cpu-acquire DIR MODE KEY LANE CPU_MILLICORES RAM_BYTES STORAGE_BYTES LEASE_MS TENURE_MS",
                 "cuda-acquire DIR MODE KEY GPU_UUID CPU_MILLICORES RAM_BYTES STORAGE_BYTES LEASE_MS TENURE_MS",
@@ -412,9 +423,10 @@ pub fn run(args: &[String]) -> Result<Value> {
                 "cuda-submit DIR MODE KEY ASSIGNMENT CLIENT_JOB INPUT_ARTIFACT RUNTIME_MS GPU_UUID add_one",
                 "cpu-resume DIR SUBMIT_KEY", "cuda-resume DIR SUBMIT_KEY CLIENT_JOB INPUT_ARTIFACT RUNTIME_MS GPU_UUID add_one",
                 "cancel DIR MODE KEY JOB REVISION","release DIR MODE KEY ASSIGNMENT REVISION"],
-            "mode":["start","retry (exact same intent/key)"], "receipt_directory":"caller-owned dedicated mode 0700",
-            "transport":"trusted explicit IPv4 loopback only; no proxies, redirects or automatic retry"}),
-        );
+            mode: &["start","retry (exact same intent/key)"],
+            receipt_directory: "caller-owned dedicated mode 0700",
+            transport: "trusted explicit IPv4 loopback only; no proxies, redirects or automatic retry",
+        }));
     }
     let [address, tenant, project, actor, auth, command @ ..] = args.as_slice() else {
         return Err(USAGE);

@@ -5513,6 +5513,15 @@ fn run_scoped_controller_fixture(ending: ControllerEnding) {
             }
         }
     }
+    let fixture = "/tmp/diffuser-fixture/runtime/turn-003-p-fixture";
+    for name in ["keeper.py", "connect.py"] {
+        let path = std::path::Path::new(fixture).join(name);
+        assert!(
+            path.is_file(),
+            "missing external runtime fixture: {}; see docs/TEST-FIXTURES.md",
+            path.display()
+        );
+    }
     let exe = std::env::current_exe().unwrap();
     let mut list = FixtureReap(
         std::process::Command::new(&exe)
@@ -5587,7 +5596,6 @@ fn run_scoped_controller_fixture(ending: ControllerEnding) {
     );
     let recv = unsafe { std::fs::File::from_raw_fd(pair[0]) };
     let send = unsafe { std::fs::File::from_raw_fd(pair[1]) };
-    let fixture = "/tmp/diffuser-fixture/runtime/turn-003-p-fixture";
     let mut command = fixture_scope_command(&keeper_unit, "25%", "134217728", "16");
     command
         .args([
@@ -10906,6 +10914,10 @@ mod bridge_v2_integration {
             let driver = std::env::var_os("DIFFUSER_LA_BRIDGE_DRIVER").unwrap_or_else(|| {
                 "/tmp/diffuser-fixture/runtime/turn-016-bridge/fixture_driver-normal.py".into()
             });
+            assert!(
+                std::path::Path::new(&driver).is_file(),
+                "missing external bridge driver; see docs/TEST-FIXTURES.md"
+            );
             let output = std::process::Command::new("/usr/bin/timeout")
                 .args(["-k", "2s", "75s", "/usr/bin/python3"])
                 .arg(driver)

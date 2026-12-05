@@ -426,7 +426,7 @@ async fn operator_cpu_and_cuda_process_walkthrough() {
             0,
         )
         .await;
-        assert_eq!(release["state"], "draining");
+        assert_eq!(release["state"], crate::error_catalog::DRAINING);
         assert_eq!(f.counts(), (1, 1, 1));
         assert!(f
             .claims

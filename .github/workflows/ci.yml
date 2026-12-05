@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust formatting and fleet tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      # Full runtime tests require private fixtures; see docs/TEST-FIXTURES.md.
+      - name: Test fleet
+        run: CARGO_BUILD_JOBS=2 cargo test cosp::fleet
+
+  adapters:
+    name: Python adapter unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test NUC Arc 140T adapter
+        run: python3 -B -m unittest discover -s adapters/nuc-140t/tests -v
+      - name: Test gamer-idle adapter
+        run: python3 -B -m unittest discover -s adapters/gamer-idle/tests -v
+      - name: Test Colab adapter (offline)
+        run: env DIFFUSER_COLAB_BIN=/nonexistent/offline-colab-only python3 -B -m unittest discover -s adapters/colab/tests -v

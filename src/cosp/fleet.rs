@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 
@@ -51,10 +51,13 @@ const MIN_JOB_CPU_MILLICORES: u64 = 100;
 const MIN_JOB_RAM_BYTES: u64 = 64 * 1024 * 1024;
 /// Running jobs allowed for one actor and project. Enforced inside the reservation transaction.
 const MAX_INFLIGHT_PER_ACTOR_PROJECT: i64 = 16;
+const DEFAULT_MAX_TERMINAL_JOB_HISTORY_ROWS: i64 = 5000;
 const FINISH_ATTEMPTS: u32 = 3;
 /// Unpinned jobs skip a worker at or above this live utilization.
 /// That covers an external process holding the GPU, including when diffuser itself has reserved no VRAM.
 const EXTERNAL_GPU_BUSY_PCT: i64 = 85;
+const VRAM_MIB: u64 = 1024 * 1024;
+const LATENCY_EWMA_ALPHA: f64 = 0.25;
 const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -96,9 +99,16 @@ pub(super) struct FleetControllerConfig {
     pub(super) admin_token_sha256: String,
     #[serde(default)]
     pub(super) db_path: Option<String>,
+    /// Global terminal job history cap. Evicted jobs no longer support idempotent replay.
+    #[serde(default = "default_max_terminal_job_history_rows")]
+    max_terminal_job_history_rows: i64,
     /// Exact additional browser origins permitted to use the MCP endpoint.
     #[serde(default)]
     mcp_allowed_origins: Vec<String>,
+}
+
+fn default_max_terminal_job_history_rows() -> i64 {
+    DEFAULT_MAX_TERMINAL_JOB_HISTORY_ROWS
 }
 
 #[derive(Clone, Deserialize)]
@@ -351,6 +361,19 @@ fn add_capacity_released_column(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+fn add_routing_reason_column(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('fleet_jobs') WHERE name='routing_reason')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        tx.execute("ALTER TABLE fleet_jobs ADD COLUMN routing_reason TEXT", [])?;
+    }
+    tx.commit()
+}
+
 fn add_operator_drained_column(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let exists: bool = tx.query_row(
@@ -395,10 +418,15 @@ fn bearer_from_headers(headers: &HeaderMap) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
+type WorkerLatencies = HashMap<(String, String), f64>;
+
 #[derive(Clone)]
 struct FleetState {
+    // Successful RPC duration in milliseconds, shared across sync and async dispatches.
+    job_latencies: Arc<Mutex<WorkerLatencies>>,
     db: Arc<Mutex<Connection>>,
     admin_sha256: String,
+    max_terminal_job_history_rows: i64,
     mcp_allowed_origins: Vec<String>,
     http: reqwest::blocking::Client,
     artifacts_dir: PathBuf,
@@ -479,7 +507,7 @@ impl FleetHealth {
                             }
                         }
                     }
-                    "draining" => workers_draining += 1,
+                    crate::error_catalog::DRAINING => workers_draining += 1,
                     "quarantined" => workers_quarantined += 1,
                     _ => workers_offline += 1,
                 }
@@ -529,6 +557,9 @@ impl FleetState {
         let admin_sha = cfg.admin_token_sha256.trim().to_ascii_lowercase();
         if admin_sha.len() != 64 || !admin_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid_admin_token_sha256".to_string());
+        }
+        if cfg.max_terminal_job_history_rows <= 0 {
+            return Err("invalid_max_terminal_job_history_rows".to_string());
         }
         let db_path = cfg
             .db_path
@@ -585,6 +616,7 @@ impl FleetState {
                  output_sha256 TEXT,
                  error_code TEXT,
                  capacity_released INTEGER NOT NULL DEFAULT 0,
+                 routing_reason TEXT,
                  created_at_ms INTEGER NOT NULL,
                  updated_at_ms INTEGER NOT NULL,
                  UNIQUE(actor, project, idempotency_key)
@@ -593,6 +625,9 @@ impl FleetState {
                  ON fleet_jobs (created_at_ms DESC, job_id DESC);
              CREATE INDEX IF NOT EXISTS fleet_jobs_scope_created_idx
                  ON fleet_jobs (actor, project, created_at_ms DESC, job_id DESC);
+             CREATE INDEX IF NOT EXISTS fleet_jobs_terminal_updated_idx
+                 ON fleet_jobs (updated_at_ms DESC, job_id DESC)
+                 WHERE state IN ('succeeded', 'failed', 'failed_uncertain');
              CREATE TABLE IF NOT EXISTS fleet_artifacts (
                  artifact_id TEXT PRIMARY KEY,
                  actor TEXT NOT NULL,
@@ -608,6 +643,7 @@ impl FleetState {
         add_capacity_released_column(&mut conn).map_err(|e| format!("fleet_schema:{e}"))?;
         add_live_gpu_columns(&mut conn).map_err(|e| format!("fleet_schema:{e}"))?;
         add_operator_drained_column(&mut conn).map_err(|e| format!("fleet_schema:{e}"))?;
+        add_routing_reason_column(&mut conn).map_err(|e| format!("fleet_schema:{e}"))?;
 
         let http = private_http_client()
             .timeout(rpc_http_timeout(MAX_JOB_TIMEOUT_SECS))
@@ -616,9 +652,13 @@ impl FleetState {
 
         let artifacts_dir = state_dir.join("fleet-artifacts");
         fs::create_dir_all(&artifacts_dir).map_err(|e| format!("fleet_artifacts_mkdir:{e}"))?;
+        prune_terminal_jobs(&conn, cfg.max_terminal_job_history_rows, None)
+            .map_err(|e| format!("fleet_job_retention:{e}"))?;
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
+            job_latencies: Arc::new(Mutex::new(HashMap::new())),
             admin_sha256: admin_sha,
+            max_terminal_job_history_rows: cfg.max_terminal_job_history_rows,
             mcp_allowed_origins: cfg.mcp_allowed_origins,
             http,
             artifacts_dir,
@@ -1091,7 +1131,7 @@ fn set_worker_accepting_inner(
         (Some("quarantined"), true) => return Err((StatusCode::CONFLICT, "worker_quarantined")),
         (Some("quarantined"), false) => "quarantined",
         (Some(_), true) => "active",
-        (Some(_), false) => "draining",
+        (Some(_), false) => crate::error_catalog::DRAINING,
     };
     tx.execute(
         "UPDATE fleet_workers SET operator_drained=?1, status=?2 WHERE worker_id=?3",
@@ -1481,6 +1521,10 @@ struct SubmitJobRequest {
     pin_gpu_uuid: Option<String>,
     #[serde(default)]
     min_vram_bytes: u64,
+    #[serde(default)]
+    required_vram_bytes: Option<u64>,
+    #[serde(default)]
+    min_vram_mb: Option<u64>,
     #[serde(default = "default_job_cpu")]
     cpu_millicores: u64,
     #[serde(default = "default_job_ram")]
@@ -1492,6 +1536,15 @@ struct SubmitJobRequest {
     #[serde(default, rename = "async")]
     run_async: bool,
 }
+impl SubmitJobRequest {
+    fn requested_vram_bytes(&self) -> u64 {
+        // Treat all supplied hints as lower bounds. MB follows GPU telemetry's MiB units.
+        self.min_vram_bytes
+            .max(self.required_vram_bytes.unwrap_or(0))
+            .max(self.min_vram_mb.unwrap_or(0).saturating_mul(VRAM_MIB))
+    }
+}
+
 fn default_job_cpu() -> u64 {
     500
 }
@@ -1579,6 +1632,7 @@ struct FreshJob {
     rpc_secret: String,
     rpc_session: String,
     matched_gpu: Option<String>,
+    routing_reason: String,
     profile_timeout_secs: u64,
     cpu_millicores: u64,
     ram_bytes: u64,
@@ -1623,6 +1677,7 @@ fn running_reply(req: &SubmitJobRequest, job: &FreshJob) -> Value {
         "idempotent_replay": false,
         "capacity_released": false,
         "gpu_uuid": job.matched_gpu,
+        "routing_reason": job.routing_reason,
         "output": Value::Null,
         "output_sha256": Value::Null,
         "error_code": Value::Null
@@ -1640,6 +1695,7 @@ fn completed_reply(
         "job_id": job.job_id,
         "worker_id": job.worker_id,
         "gpu_uuid": job.matched_gpu,
+        "routing_reason": job.routing_reason,
         "capability": req.capability,
         "state": persisted_state(outcome, always_release),
         "idempotent_replay": false,
@@ -1670,7 +1726,8 @@ fn prepare_job(
             "token does not allow this capability".into(),
         ));
     }
-    if req.min_vram_bytes > auth.max_vram_bytes {
+    let min_vram_bytes = req.requested_vram_bytes();
+    if min_vram_bytes > auth.max_vram_bytes {
         return Err((
             StatusCode::FORBIDDEN,
             "vram_limit_exceeded",
@@ -1698,21 +1755,21 @@ fn prepare_job(
             )
         })?;
 
-    let existing: Option<(String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, i64)> = tx
+    let existing: Option<(String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, i64, Option<String>)> = tx
         .query_row(
-            "SELECT job_id, worker_id, state, gpu_uuid, output_json, output_sha256, error_code, capacity_released
+            "SELECT job_id, worker_id, state, gpu_uuid, output_json, output_sha256, error_code, capacity_released, routing_reason
              FROM fleet_jobs WHERE actor=?1 AND project=?2 AND idempotency_key=?3",
             params![auth.actor, auth.project, idemp_key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
         )
         .optional()
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable", "idemp query".into()))?;
-    if let Some((jid, wid, st, gpu, out_j, out_sha, err_c, released)) = existing {
+    if let Some((jid, wid, st, gpu, out_j, out_sha, err_c, released, routing_reason)) = existing {
         let output: Value = out_j
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or(Value::Null);
-        return Ok(PrepareOutcome::Replay(json!({
+        let mut reply = json!({
             "schema_version": "diffuser-fleet/v1",
             "job_id": jid,
             "worker_id": wid,
@@ -1724,7 +1781,11 @@ fn prepare_job(
             "output": output,
             "output_sha256": out_sha,
             "error_code": err_c
-        })));
+        });
+        if let Some(reason) = routing_reason {
+            reply["routing_reason"] = json!(reason);
+        }
+        return Ok(PrepareOutcome::Replay(reply));
     }
 
     // Service-owned floors. A caller who omits resources or sends 0 still consumes capacity.
@@ -1736,11 +1797,11 @@ fn prepare_job(
             "SELECT worker_id, rpc_url, rpc_secret_hex, cpu_total - cpu_reserved, ram_total - ram_reserved,
                     vram_total - vram_reserved, gpus_json, capabilities_json, last_heartbeat_ms, rpc_session,
                     live_vram_free_bytes, gpu_util_pct, gpus_live_json, vram_total
-             FROM fleet_workers WHERE status='active' AND rpc_session IS NOT NULL",
+             FROM fleet_workers WHERE status='active' AND operator_drained=0 AND rpc_session IS NOT NULL",
         )
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable", "sched query".into()))?;
 
-    let mut candidates: Vec<(
+    let candidates: Vec<(
         String,
         String,
         String,
@@ -1790,14 +1851,25 @@ fn prepare_job(
             )
         })?;
     drop(stmt);
-    candidates.sort_by(|a, b| {
-        worker_tier_rank(&a.0, a.13)
-            .cmp(&worker_tier_rank(&b.0, b.13))
-            .then_with(|| b.5.cmp(&a.5))
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    // Snapshot latency once per scheduling decision; never hold its lock during RPC.
+    let latencies = state
+        .job_latencies
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|((_, capability), _)| capability == &req.capability)
+        .map(|((worker, _), latency)| (worker.clone(), *latency))
+        .collect::<HashMap<_, _>>();
 
-    let mut chosen = None;
+    let mut chosen: Option<(
+        RoutingRank,
+        String,
+        Url,
+        String,
+        String,
+        Option<String>,
+        u64,
+    )> = None;
     // True when a live capability match was rejected only by external utilization or live free VRAM.
     let mut blocked_by_live = false;
     for (
@@ -1814,7 +1886,7 @@ fn prepare_job(
         live_free,
         gpu_util,
         gpus_live,
-        _vram_total,
+        vram_total,
     ) in candidates
     {
         // Existing enrollments are also checked before any reservation or RPC.
@@ -1840,10 +1912,10 @@ fn prepare_job(
         let Some(cap_entry) = matching_cap else {
             continue;
         };
-        let cpu_ok = (f_cpu as u64) >= cpu_millicores;
-        let ram_ok = (f_ram as u64) >= ram_bytes;
+        let cpu_ok = (f_cpu.max(0) as u64) >= cpu_millicores;
+        let ram_ok = (f_ram.max(0) as u64) >= ram_bytes;
         let accounting_free = f_vram.max(0) as u64;
-        if !cpu_ok || !ram_ok || accounting_free < req.min_vram_bytes {
+        if !cpu_ok || !ram_ok || accounting_free < min_vram_bytes {
             continue;
         }
         // An exact pin is admitted only on that GPU's own live free memory, never the host sum.
@@ -1855,13 +1927,9 @@ fn prepare_job(
             None => live_free,
         };
         let effective = effective_vram_bytes(f_vram, live_for_job);
-        if effective < req.min_vram_bytes {
+        if effective < min_vram_bytes {
             // Reserved capacity would allow the job, but the GPU does not have that much free right now.
             blocked_by_live = true;
-            if req.pin_gpu_uuid.is_some() {
-                // An exact UUID is never replaced with a different GPU.
-                break;
-            }
             continue;
         }
         if req.pin_gpu_uuid.is_none() && external_gpu_busy(gpu_util) {
@@ -1873,18 +1941,30 @@ fn prepare_job(
             .clone()
             .or_else(|| cap_entry.gpu_uuid.clone())
             .or_else(|| gpus.first().map(|g| g.uuid.clone()));
-        chosen = Some((
-            wid,
-            url,
-            secret,
-            session,
-            gpu_sel,
-            bounded_timeout_secs(cap_entry.timeout_secs),
-        ));
-        break;
+        let rank = RoutingRank {
+            tier: worker_tier(&wid, vram_total),
+            tier_rank: worker_tier_rank(&wid, vram_total),
+            headroom_bytes: effective,
+            gpu_util_pct: gpu_util.filter(|pct| (0..=100).contains(pct)),
+            latency_ms: latencies.get(&wid).copied(),
+        };
+        if chosen
+            .as_ref()
+            .is_none_or(|(best, best_id, ..)| rank.preferred_to(&wid, best, best_id))
+        {
+            chosen = Some((
+                rank,
+                wid,
+                url,
+                secret,
+                session,
+                gpu_sel,
+                bounded_timeout_secs(cap_entry.timeout_secs),
+            ));
+        }
     }
 
-    let Some((wid, url, secret, session, gpu_sel, profile_timeout)) = chosen else {
+    let Some((rank, wid, url, secret, session, gpu_sel, profile_timeout)) = chosen else {
         if blocked_by_live {
             return Err((
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1899,6 +1979,7 @@ fn prepare_job(
         ));
     };
 
+    let routing_reason = rank.reason();
     let inflight: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM fleet_jobs WHERE actor=?1 AND project=?2 AND state='running'",
@@ -1931,14 +2012,14 @@ fn prepare_job(
 
     tx.execute(
         "UPDATE fleet_workers SET cpu_reserved=cpu_reserved+?1, ram_reserved=ram_reserved+?2, vram_reserved=vram_reserved+?3 WHERE worker_id=?4",
-        params![cpu_millicores as i64, ram_bytes as i64, req.min_vram_bytes as i64, wid],
+        params![cpu_millicores as i64, ram_bytes as i64, min_vram_bytes as i64, wid],
     )
     .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable", "reserve failed".into()))?;
 
     tx.execute(
-        "INSERT INTO fleet_jobs (job_id, idempotency_key, actor, project, capability, worker_id, gpu_uuid, state, input_json, capacity_released, created_at_ms, updated_at_ms)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,'running',?8,0,?9,?9)",
-        params![jid, idemp_key, auth.actor, auth.project, req.capability, wid, gpu_sel, input_str, now as i64],
+        "INSERT INTO fleet_jobs (job_id, idempotency_key, actor, project, capability, worker_id, gpu_uuid, state, input_json, capacity_released, created_at_ms, updated_at_ms, routing_reason)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,'running',?8,0,?9,?9,?10)",
+        params![jid, idemp_key, auth.actor, auth.project, req.capability, wid, gpu_sel, input_str, now as i64, routing_reason],
     )
     .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable", "job insert failed".into()))?;
 
@@ -1960,8 +2041,63 @@ fn prepare_job(
         profile_timeout_secs: profile_timeout,
         cpu_millicores,
         ram_bytes,
-        min_vram_bytes: req.min_vram_bytes,
+        min_vram_bytes,
+        routing_reason,
     }))
+}
+
+// Tier is a hard ordering. Within a tier, each GiB of effective VRAM earns
+// one point. Utilization and latency each contribute a bounded penalty of
+// up to one point, so small headroom differences can yield to faster workers.
+struct RoutingRank {
+    tier: &'static str,
+    tier_rank: u8,
+    headroom_bytes: u64,
+    gpu_util_pct: Option<i64>,
+    latency_ms: Option<f64>,
+}
+
+impl RoutingRank {
+    fn score(&self) -> f64 {
+        let headroom_gib = self.headroom_bytes as f64 / (1024 * VRAM_MIB) as f64;
+        // Unknown telemetry gets a neutral midpoint, not a perfect score.
+        let utilization = self.gpu_util_pct.unwrap_or(50) as f64 / 100.0;
+        let latency_ms = self.latency_ms.unwrap_or(1000.0);
+        headroom_gib - utilization - latency_ms / (latency_ms + 1000.0)
+    }
+
+    fn preferred_to(&self, worker_id: &str, other: &Self, other_id: &str) -> bool {
+        self.tier_rank
+            .cmp(&other.tier_rank)
+            .then_with(|| other.score().total_cmp(&self.score()))
+            .then_with(|| other.headroom_bytes.cmp(&self.headroom_bytes))
+            .then_with(|| worker_id.cmp(other_id))
+            .is_lt()
+    }
+
+    fn reason(&self) -> String {
+        let util = self
+            .gpu_util_pct
+            .map_or("unknown".into(), |v| v.to_string());
+        let latency = self
+            .latency_ms
+            .map_or("unknown".into(), |v| format!("{v:.2}"));
+        format!(
+            "tier={}; scheduler_score={:.6}; effective_vram_bytes={}; gpu_util_pct={}; latency_ewma_ms={}",
+            self.tier, self.score(), self.headroom_bytes, util, latency
+        )
+    }
+}
+
+fn record_job_latency(state: &FleetState, worker_id: &str, capability: &str, elapsed: Duration) {
+    let sample = elapsed.as_secs_f64() * 1000.0;
+    state
+        .job_latencies
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry((worker_id.to_owned(), capability.to_owned()))
+        .and_modify(|ewma| *ewma += LATENCY_EWMA_ALPHA * (sample - *ewma))
+        .or_insert(sample);
 }
 
 fn dispatch_worker(state: &FleetState, job: &FreshJob, req: &SubmitJobRequest) -> WorkerOutcome {
@@ -1983,6 +2119,7 @@ fn dispatch_worker(state: &FleetState, job: &FreshJob, req: &SubmitJobRequest) -
     }))
     .unwrap_or_default();
     let sig = sign_rpc(&job.rpc_secret, &rpc_payload);
+    let started = Instant::now();
     let worker_res = state
         .http
         .post(fleet_endpoint(&job.rpc_url, "/v1/fleet-worker/run"))
@@ -1991,7 +2128,12 @@ fn dispatch_worker(state: &FleetState, job: &FreshJob, req: &SubmitJobRequest) -
         .header("x-diffuser-signature", sig)
         .body(rpc_payload)
         .send();
-    interpret_worker(worker_res)
+    let outcome = interpret_worker(worker_res);
+    // Failure and timeout samples must not make fast failures look like fast jobs.
+    if outcome.state == "succeeded" {
+        record_job_latency(state, &job.worker_id, &req.capability, started.elapsed());
+    }
+    outcome
 }
 
 fn interpret_worker(
@@ -2049,6 +2191,25 @@ fn interpret_worker(
             cleanup_ok: false,
         },
     }
+}
+
+/// Keep the most recently completed jobs, with a stable job ID tie-breaker.
+/// Reserve one slot for a just-finalized job even if timestamps tie or the clock moves back.
+/// Only known terminal states are eligible; active and unknown states are never removed.
+fn prune_terminal_jobs(
+    conn: &Connection,
+    max_rows: i64,
+    just_finished: Option<&str>,
+) -> rusqlite::Result<usize> {
+    let keep_others = max_rows - i64::from(just_finished.is_some());
+    conn.execute(
+        "DELETE FROM fleet_jobs WHERE job_id IN (
+             SELECT job_id FROM fleet_jobs
+             WHERE state IN ('succeeded', 'failed', 'failed_uncertain') AND job_id IS NOT ?1
+             ORDER BY updated_at_ms DESC, job_id DESC LIMIT -1 OFFSET ?2
+         )",
+        params![just_finished, keep_others],
+    )
 }
 
 fn finish_job(
@@ -2127,6 +2288,13 @@ fn finish_job(
                 eprintln!("fleet_finish_job: {msg}");
                 return Err(msg);
             }
+        }
+        if let Err(err) =
+            prune_terminal_jobs(&tx, state.max_terminal_job_history_rows, Some(&job.job_id))
+        {
+            let msg = format!("job retention job_id={} err={err}", job.job_id);
+            eprintln!("fleet_finish_job: {msg}");
+            return Err(msg);
         }
     } else if updated != 0 {
         let msg = format!("job update matched {updated} rows job_id={}", job.job_id);
@@ -2291,6 +2459,8 @@ struct JobSummary {
     capacity_released: bool,
     created_at_ms: i64,
     updated_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing_reason: Option<String>,
 }
 
 fn list_jobs_inner(
@@ -2301,7 +2471,7 @@ fn list_jobs_inner(
     let conn = state.db.lock().map_err(|_| STORAGE_UNAVAILABLE)?;
     let mut sql = String::from(
         "SELECT job_id, idempotency_key, actor, project, capability, worker_id, gpu_uuid, state,
-                output_sha256, error_code, capacity_released, created_at_ms, updated_at_ms
+                output_sha256, error_code, capacity_released, created_at_ms, updated_at_ms, routing_reason
          FROM fleet_jobs WHERE 1=1",
     );
     let mut values: Vec<&dyn rusqlite::ToSql> = Vec::new();
@@ -2339,6 +2509,7 @@ fn list_jobs_inner(
                 capacity_released: row.get::<_, i64>(10)? != 0,
                 created_at_ms: row.get(11)?,
                 updated_at_ms: row.get(12)?,
+                routing_reason: row.get(13)?,
             })
         })
         .map_err(|_| STORAGE_UNAVAILABLE)?
@@ -2394,13 +2565,13 @@ fn get_job_inner(
         .db
         .lock()
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"))?;
-    let row: Option<(String, String, String, String, Option<String>, String, Option<String>, Option<String>, Option<String>, i64, i64, i64, Option<String>)> = conn
+    let row: Option<(String, String, String, String, Option<String>, String, Option<String>, Option<String>, Option<String>, i64, i64, i64, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT actor, project, capability, worker_id, gpu_uuid, state, output_json, output_sha256, error_code, capacity_released, created_at_ms, updated_at_ms,
-                    CASE WHEN ?2 THEN input_json END
+                    CASE WHEN ?2 THEN input_json END, routing_reason
              FROM fleet_jobs WHERE job_id=?1",
             params![job_id, include_input],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?)),
         )
         .optional()
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"))?;
@@ -2418,6 +2589,7 @@ fn get_job_inner(
         c_at,
         u_at,
         input,
+        routing_reason,
     )) = row
     else {
         return Err((StatusCode::NOT_FOUND, "job_not_found"));
@@ -2445,6 +2617,9 @@ fn get_job_inner(
         "created_at_ms": c_at,
         "updated_at_ms": u_at
     });
+    if let Some(reason) = routing_reason {
+        result["routing_reason"] = json!(reason);
+    }
     if let Some(input) = input {
         result["input"] = serde_json::from_str(&input).map_err(|_| STORAGE_UNAVAILABLE)?;
     }
@@ -2815,7 +2990,7 @@ async fn handle_mcp(State(state): State<FleetState>, request: Request) -> Respon
                     "tools": [
                         {"name": "fleet_discover", "description": "Discover live Diffuser capabilities and available CPU/GPU capacity.", "inputSchema": {"type": "object", "properties": {}}},
                         {"name": "fleet_list_workers", "description": "List all enrolled Diffuser workers and live resources (admin).", "inputSchema": {"type": "object", "properties": {}}},
-                        {"name": "fleet_submit_job", "description": "Submit an idempotent job by capability and optional exact GPU UUID. Set async true to return while the job is still running.", "inputSchema": {"type": "object", "required": ["capability", "idempotency_key"], "properties": {"capability": {"type": "string"}, "idempotency_key": {"type": "string"}, "pin_gpu_uuid": {"type": "string"}, "input": {"type": "object"}, "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 21600}, "min_vram_bytes": {"type": "integer", "minimum": 0}, "cpu_millicores": {"type": "integer", "minimum": 0}, "ram_bytes": {"type": "integer", "minimum": 0}, "async": {"type": "boolean"}}}},
+                        {"name": "fleet_submit_job", "description": "Submit an idempotent job by capability and optional exact GPU UUID. Set async true to return while the job is still running.", "inputSchema": {"type": "object", "required": ["capability", "idempotency_key"], "properties": {"capability": {"type": "string"}, "idempotency_key": {"type": "string"}, "pin_gpu_uuid": {"type": "string"}, "input": {"type": "object"}, "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 21600}, "min_vram_bytes": {"type": "integer", "minimum": 0}, "min_vram_mb": {"type": "integer", "minimum": 0, "description": "Minimum free VRAM in MiB"}, "required_vram_bytes": {"type": "integer", "minimum": 0}, "cpu_millicores": {"type": "integer", "minimum": 0}, "ram_bytes": {"type": "integer", "minimum": 0}, "async": {"type": "boolean"}}}},
                         {"name": "fleet_get_job", "description": "Read durable job status and verified output digest.", "inputSchema": {"type": "object", "required": ["job_id"], "properties": {"job_id": {"type": "string"}}}},
                         {"name": "fleet_issue_token", "description": "Issue a scoped caller token for a human or agent (admin).", "inputSchema": {"type": "object", "required": ["actor", "project", "allowed_capabilities"], "properties": {"actor": {"type": "string"}, "project": {"type": "string"}, "allowed_capabilities": {"type": "array", "items": {"type": "string"}}, "max_vram_bytes": {"type": "integer", "minimum": 0}, "ttl_secs": {"type": "integer", "minimum": 0}}}},
                         {"name": "fleet_list_jobs", "description": "List durable job summaries in the caller's scope. Admin callers see all jobs.", "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}, "state": {"type": "string"}, "capability": {"type": "string"}, "worker_id": {"type": "string"}}}},
@@ -3730,6 +3905,11 @@ mod tests {
         assert_eq!(reply["state"], "succeeded");
         assert_eq!(reply["output"], request.input);
         assert_eq!(reply["capacity_released"], true);
+        assert!(state
+            .job_latencies
+            .lock()
+            .unwrap()
+            .contains_key(&("worker".into(), "fixture".into())));
         assert_eq!(
             submit_job_inner(&state, &auth, "fixture", &request)
                 .unwrap()
@@ -3872,6 +4052,315 @@ mod tests {
 
         drop(state);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    // All routing fixtures use synthetic workers and never dispatch to real hosts.
+    fn routing_fixture(name: &str, workers: &[(&str, u64)]) -> (PathBuf, FleetState, CallerAuth) {
+        let (root, state, headers) = open_state(name);
+        let auth = state.authenticate(&headers).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for &(worker_id, vram_mb) in workers {
+                let mut enrollment = fixture_enrollment(SESSION);
+                enrollment["worker_id"] = json!(worker_id);
+                enrollment["vram_bytes"] = json!(vram_mb * VRAM_MIB);
+                enrollment["capabilities"] = json!([
+                    {"capability":"render","kind":"exec"},
+                    {"capability":"other","kind":"exec"}
+                ]);
+                let response = handle_enroll(
+                    State(state.clone()),
+                    headers.clone(),
+                    Json(serde_json::from_value(enrollment).unwrap()),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+        });
+        (root, state, auth)
+    }
+
+    fn routing_job(state: &FleetState, auth: &CallerAuth, key: &str, body: Value) -> FreshJob {
+        let req = serde_json::from_value(body).unwrap();
+        let PrepareOutcome::Fresh(job) = prepare_job(state, auth, key, &req).unwrap() else {
+            panic!("expected fresh reservation");
+        };
+        job
+    }
+
+    fn routing_telemetry(
+        state: &FleetState,
+        worker: &str,
+        free_mb: Option<u64>,
+        util: Option<i64>,
+    ) {
+        state.db.lock().unwrap().execute(
+            "UPDATE fleet_workers SET live_vram_free_bytes=?1, gpu_util_pct=?2 WHERE worker_id=?3",
+            params![free_mb.map(|mb| (mb * VRAM_MIB) as i64), util, worker],
+        ).unwrap();
+    }
+
+    #[test]
+    fn smart_routing_skips_non_active_stale_and_mismatched_workers() {
+        let (root, state, auth) = routing_fixture(
+            "routing-exclusions",
+            &[
+                ("a15-rtx4060-01", 24000),
+                ("quarantine", 22000),
+                ("offline", 20000),
+                ("stale", 18000),
+                ("wrong-capability", 16000),
+                ("operator-drained", 14000),
+                ("echo", 12000),
+                ("warp", 8000),
+                ("runpod-gpu", 24000),
+            ],
+        );
+        set_worker_accepting_inner(&state, "a15-rtx4060-01", false).unwrap();
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE fleet_workers SET status='quarantined' WHERE worker_id='quarantine';
+             UPDATE fleet_workers SET status='offline' WHERE worker_id='offline';
+             UPDATE fleet_workers SET last_heartbeat_ms=0 WHERE worker_id='stale';
+             UPDATE fleet_workers SET capabilities_json='[]' WHERE worker_id='wrong-capability';
+             UPDATE fleet_workers SET operator_drained=1 WHERE worker_id='operator-drained';",
+            )
+            .unwrap();
+        let base = json!({"capability":"render"});
+        assert_eq!(
+            routing_job(&state, &auth, "echo", base.clone()).worker_id,
+            "echo"
+        );
+        set_worker_accepting_inner(&state, "echo", false).unwrap();
+        assert_eq!(
+            routing_job(&state, &auth, "warp", base.clone()).worker_id,
+            "warp"
+        );
+        // An active worker can also be excluded by external GPU load.
+        routing_telemetry(&state, "warp", Some(8000), Some(95));
+        assert_eq!(
+            routing_job(&state, &auth, "cloud", base).worker_id,
+            "runpod-gpu"
+        );
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn smart_routing_vram_hints_spill_over_and_reserve_the_strictest_minimum() {
+        let (root, state, auth) = routing_fixture(
+            "routing-vram",
+            &[
+                ("echo", 12000),
+                ("warp", 8000),
+                ("nuc-140t", 16000),
+                ("runpod-gpu", 24000),
+            ],
+        );
+        routing_telemetry(&state, "echo", Some(2000), Some(0));
+        routing_telemetry(&state, "warp", Some(7500), Some(1));
+        routing_telemetry(&state, "nuc-140t", Some(1000), Some(0));
+        let small = routing_job(
+            &state,
+            &auth,
+            "small",
+            json!({"capability":"render","min_vram_mb":6000}),
+        );
+        assert_eq!(small.worker_id, "warp");
+        assert_eq!(small.min_vram_bytes, 6000 * VRAM_MIB);
+        // Absent telemetry falls back to accounting memory, not zero.
+        routing_telemetry(&state, "nuc-140t", None, None);
+        let req = json!({"capability":"render","min_vram_mb":9000,
+            "required_vram_bytes":10000 * VRAM_MIB,"min_vram_bytes":9500 * VRAM_MIB});
+        let large = routing_job(&state, &auth, "large", req.clone());
+        assert_eq!(large.worker_id, "nuc-140t");
+        assert_eq!(large.min_vram_bytes, 10000 * VRAM_MIB);
+        let reserved: i64 = state
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT vram_reserved FROM fleet_workers WHERE worker_id='nuc-140t'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reserved as u64, large.min_vram_bytes);
+        // Reserved memory is still a hard upper bound even if live telemetry is optimistic.
+        routing_telemetry(&state, "nuc-140t", Some(16000), Some(0));
+        assert_eq!(
+            routing_job(&state, &auth, "cloud", req.clone()).worker_id,
+            "runpod-gpu"
+        );
+        let mut limited = auth.clone();
+        limited.max_vram_bytes = 9999 * VRAM_MIB;
+        let request = serde_json::from_value(req).unwrap();
+        assert!(matches!(
+            prepare_job(&state, &limited, "limited", &request),
+            Err((StatusCode::FORBIDDEN, "vram_limit_exceeded", _))
+        ));
+        // Conversion is saturating, so absurd requests cannot wrap into small reservations.
+        let huge: SubmitJobRequest = serde_json::from_value(json!({
+            "capability":"render","min_vram_mb":u64::MAX
+        }))
+        .unwrap();
+        assert_eq!(huge.requested_vram_bytes(), u64::MAX);
+        assert!(matches!(
+            prepare_job(&state, &auth, "huge", &huge),
+            Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "capability_unavailable",
+                _
+            ))
+        ));
+        finish_job(&state, &large, &panicked_outcome(), true).unwrap();
+        let reserved: i64 = state
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT vram_reserved FROM fleet_workers WHERE worker_id='nuc-140t'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reserved, 0);
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn smart_routing_scores_live_headroom_utilization_and_capability_latency() {
+        let (root, state, auth) = routing_fixture("routing-score", &[("a", 12000), ("b", 12000)]);
+        let base = json!({"capability":"render"});
+        routing_telemetry(&state, "a", Some(2000), Some(0));
+        routing_telemetry(&state, "b", Some(8000), Some(0));
+        assert_eq!(
+            routing_job(&state, &auth, "headroom", base.clone()).worker_id,
+            "b"
+        );
+        routing_telemetry(&state, "a", Some(8000), Some(70));
+        routing_telemetry(&state, "b", Some(8000), Some(10));
+        assert_eq!(
+            routing_job(&state, &auth, "util", base.clone()).worker_id,
+            "b"
+        );
+        routing_telemetry(&state, "a", Some(8000), Some(10));
+        record_job_latency(&state, "a", "render", Duration::from_millis(2000));
+        record_job_latency(&state, "a", "render", Duration::from_millis(1000));
+        record_job_latency(&state, "b", "render", Duration::from_millis(100));
+        assert_eq!(
+            state.job_latencies.lock().unwrap()[&("a".into(), "render".into())],
+            1750.0
+        );
+        let fast = routing_job(&state, &auth, "latency", base.clone());
+        assert_eq!(fast.worker_id, "b");
+        assert!(fast.routing_reason.contains("tier=local_gpu"));
+        assert!(fast.routing_reason.contains("gpu_util_pct=10"));
+        assert!(fast.routing_reason.contains("latency_ewma_ms=100.00"));
+        assert!(fast.routing_reason.contains("scheduler_score="));
+        // Latency history for other capabilities must not change this ranking.
+        record_job_latency(&state, "a", "other", Duration::from_millis(10));
+        record_job_latency(&state, "b", "other", Duration::from_secs(10));
+        assert_eq!(
+            routing_job(&state, &auth, "other", json!({"capability":"other"})).worker_id,
+            "a"
+        );
+        let req: SubmitJobRequest = serde_json::from_value(base).unwrap();
+        let PrepareOutcome::Replay(replay) = prepare_job(&state, &auth, "latency", &req).unwrap()
+        else {
+            panic!("expected replay")
+        };
+        assert_eq!(replay["routing_reason"], fast.routing_reason);
+        assert_eq!(
+            running_reply(&req, &fast)["routing_reason"],
+            fast.routing_reason
+        );
+        assert_eq!(
+            completed_reply(&req, &fast, &panicked_outcome(), true)["routing_reason"],
+            fast.routing_reason
+        );
+        assert_eq!(
+            get_job_inner(&state, &auth, &fast.job_id, false).unwrap()["routing_reason"],
+            fast.routing_reason
+        );
+        let listed = list_jobs_inner(&state, &auth, &JobListFilters::default()).unwrap();
+        let listed_job = listed["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["job_id"] == fast.job_id)
+            .unwrap();
+        assert_eq!(listed_job["routing_reason"], fast.routing_reason);
+        drop(state);
+        let reopened = FleetState::open(&root.join("controller.json"), &root).unwrap();
+        assert_eq!(
+            get_job_inner(&reopened, &auth, &fast.job_id, false).unwrap()["routing_reason"],
+            fast.routing_reason
+        );
+        assert!(reopened.job_latencies.lock().unwrap().is_empty());
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn smart_routing_keeps_gpu_tiers_ahead_of_better_scoring_cpu() {
+        let (root, state, auth) = routing_fixture(
+            "routing-cpu-last",
+            &[("local", 8000), ("runpod-gpu", 24000), ("cpu", 0)],
+        );
+        // All GPU VRAM is occupied, but these zero-VRAM jobs can still run.
+        for worker in ["local", "runpod-gpu"] {
+            routing_telemetry(&state, worker, Some(0), Some(84));
+            record_job_latency(&state, worker, "render", Duration::from_secs(60));
+        }
+        routing_telemetry(&state, "cpu", Some(0), Some(0));
+        record_job_latency(&state, "cpu", "render", Duration::from_millis(1));
+        let base = json!({"capability":"render"});
+        assert_eq!(
+            routing_job(&state, &auth, "local", base.clone()).worker_id,
+            "local"
+        );
+        set_worker_accepting_inner(&state, "local", false).unwrap();
+        assert_eq!(
+            routing_job(&state, &auth, "cloud", base.clone()).worker_id,
+            "runpod-gpu"
+        );
+        set_worker_accepting_inner(&state, "runpod-gpu", false).unwrap();
+        assert_eq!(routing_job(&state, &auth, "cpu", base).worker_id, "cpu");
+        let request =
+            serde_json::from_value(json!({"capability":"render","required_vram_bytes":1})).unwrap();
+        assert!(matches!(
+            prepare_job(&state, &auth, "cpu-vram", &request),
+            Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "capability_unavailable",
+                _
+            ))
+        ));
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn routing_reason_migration_preserves_legacy_jobs() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE fleet_jobs(job_id TEXT); INSERT INTO fleet_jobs VALUES ('old');",
+        )
+        .unwrap();
+        add_routing_reason_column(&mut db).unwrap();
+        add_routing_reason_column(&mut db).unwrap();
+        let reason: Option<String> = db
+            .query_row(
+                "SELECT routing_reason FROM fleet_jobs WHERE job_id='old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, None);
     }
 
     fn open_state(name: &str) -> (PathBuf, FleetState, HeaderMap) {
@@ -4047,6 +4536,161 @@ mod tests {
              VALUES (?1,?1,?2,?3,?4,?5,?6,'{\"fixture_input\":true}','null',2,?7,?7+1)",
             params![id, owner.0, owner.1, offer.0, offer.1, status, at],
         ).unwrap();
+    }
+
+    fn configure_job_retention(root: &Path, max_rows: i64) {
+        fs::write(
+            root.join("controller.json"),
+            json!({
+                "admin_token_sha256": sha256_hex(b"fixture"),
+                "max_terminal_job_history_rows": max_rows,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn retained_job_ids(state: &FleetState) -> Vec<String> {
+        let conn = state.db.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT job_id FROM fleet_jobs ORDER BY job_id")
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn terminal_job_retention_prunes_existing_history_on_open() {
+        let (root, state, _) = open_state("retention-open");
+        assert_eq!(state.max_terminal_job_history_rows, 5000);
+        for (id, status, at) in [
+            ("old-failure", "failed_uncertain", 1),
+            ("old-success", "succeeded", 2),
+            ("tied-a", "failed", 3),
+            ("tied-b", "succeeded", 3),
+            ("recent", "failed_uncertain", 4),
+            ("running", "running", 0),
+            ("queued", "queued", 0),
+            ("active", "active", 0),
+            ("unknown", "future_state", 0),
+        ] {
+            seed_job(
+                &state,
+                id,
+                ("actor", "project"),
+                ("fixture", "worker"),
+                status,
+                at,
+            );
+        }
+        // A long-running job that completed recently is newer than its creation time.
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE fleet_jobs SET created_at_ms=0 WHERE job_id='recent'",
+                [],
+            )
+            .unwrap();
+        drop(state);
+
+        let config = root.join("controller.json");
+        for invalid in [0, -1] {
+            configure_job_retention(&root, invalid);
+            assert_eq!(
+                FleetState::open(&config, &root).err().as_deref(),
+                Some("invalid_max_terminal_job_history_rows")
+            );
+        }
+        configure_job_retention(&root, 2);
+        let expected = ["active", "queued", "recent", "running", "tied-b", "unknown"];
+        for _ in 0..2 {
+            let state = FleetState::open(&config, &root).unwrap();
+            assert_eq!(state.max_terminal_job_history_rows, 2);
+            assert_eq!(retained_job_ids(&state), expected);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn terminal_job_retention_prunes_on_finish_and_preserves_replay() {
+        let (root, state, headers) = open_state("retention-finish");
+        drop(state);
+        configure_job_retention(&root, 2);
+        let state = FleetState::open(&root.join("controller.json"), &root).unwrap();
+        let app = mounted_fleet(&root, true);
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(enroll_fixture(&app, SESSION));
+        let auth = state.authenticate(&headers).unwrap();
+        let req: SubmitJobRequest =
+            serde_json::from_value(json!({"capability":"fixture"})).unwrap();
+        let PrepareOutcome::Fresh(job) = prepare_job(&state, &auth, "finishing", &req).unwrap()
+        else {
+            panic!("expected fresh reservation");
+        };
+        let PrepareOutcome::Fresh(running) =
+            prepare_job(&state, &auth, "still-running", &req).unwrap()
+        else {
+            panic!("expected fresh reservation");
+        };
+        let owner = (auth.actor.as_str(), auth.project.as_str());
+        let offer = ("fixture", "worker");
+        seed_job(&state, "old", owner, offer, "failed", 1);
+        // A future completion timestamp must not cause the just-finalized row to be evicted.
+        seed_job(&state, "recent", owner, offer, "succeeded", i64::MAX - 1);
+        seed_job(&state, "queued", owner, offer, "queued", 0);
+
+        let success = WorkerOutcome {
+            state: "succeeded",
+            output: json!({"result": "fixture"}),
+            output_sha256: None,
+            error_code: None,
+            cleanup_ok: true,
+        };
+        finish_job(&state, &job, &success, false).unwrap();
+        let mut expected = vec![
+            job.job_id.clone(),
+            running.job_id.clone(),
+            "queued".into(),
+            "recent".into(),
+        ];
+        expected.sort();
+        assert_eq!(retained_job_ids(&state), expected);
+        let reserved = (
+            running.cpu_millicores as i64,
+            running.ram_bytes as i64,
+            running.min_vram_bytes as i64,
+        );
+        assert_eq!(worker_reserved(&state), reserved);
+        // A retried finalization must not evict another row or release capacity twice.
+        finish_job(&state, &job, &success, false).unwrap();
+        assert_eq!(retained_job_ids(&state), expected);
+        assert_eq!(worker_reserved(&state), reserved);
+
+        for (key, id, status) in [
+            ("finishing", job.job_id.as_str(), "succeeded"),
+            ("still-running", running.job_id.as_str(), "running"),
+            ("queued", "queued", "queued"),
+            ("recent", "recent", "succeeded"),
+        ] {
+            let PrepareOutcome::Replay(reply) = prepare_job(&state, &auth, key, &req).unwrap()
+            else {
+                panic!("expected idempotent replay");
+            };
+            assert_eq!(reply["job_id"], id);
+            assert_eq!(reply["state"], status);
+            assert_eq!(reply["idempotent_replay"], true);
+            if key == "finishing" {
+                assert_eq!(reply["output"], success.output);
+            }
+        }
+        drop(app);
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn fixture_enrollment(session: &str) -> Value {
@@ -5189,6 +5833,12 @@ mod tests {
         assert_eq!(listed["state"], "succeeded");
         assert_eq!(listed["capacity_released"], true);
         assert_eq!(listed["job_id"], job_id);
+        assert_eq!(listed["routing_reason"], accepted["routing_reason"]);
+        assert!(state
+            .job_latencies
+            .lock()
+            .unwrap()
+            .contains_key(&("worker".into(), "fixture".into())));
 
         let mcp_get = runtime.block_on(async {
             let response = call_mcp(

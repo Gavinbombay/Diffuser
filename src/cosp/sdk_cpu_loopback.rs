@@ -298,7 +298,10 @@ async fn sdk_cpu_lifecycle_over_private_loopback() {
             .unwrap();
     let (held, charged, outbox) = claims.counts().unwrap();
     assert_eq!((held, charged), (1, 1));
-    assert_eq!(claims.state(assignment.as_str()).unwrap(), "draining");
+    assert_eq!(
+        claims.state(assignment.as_str()).unwrap(),
+        crate::error_catalog::DRAINING
+    );
     assert!(claims
         .assignment_stop_recorded(assignment.as_str())
         .unwrap());
@@ -326,7 +329,7 @@ async fn sdk_cpu_lifecycle_over_private_loopback() {
     let proof = json!({"assignment":assignment,"job":accepted.job_id,"artifact":output,"durable_bytes":disk.bytes,
         "durable_sha256":digest,"worker_receipt_sha256":worker_digest,"input_sha256":report.sha256,
         "compute_sha256":report.output_sha256,"same_bytes_after_release_request":true,"same_bytes_after_listener_and_worker_drop":true,
-        "assignment_state":"draining","signed_worker_stop_ack_digest":hex::encode(stop_digest),
+        "assignment_state":crate::error_catalog::DRAINING,"signed_worker_stop_ack_digest":hex::encode(stop_digest),
         "worker_close_receipts":worker_close,"witnessed_cleanup_receipts":witnessed,"held_claims":held,"quota_charges":charged,"outbox":outbox,"work_entries":1});
     println!("LIFECYCLE {proof}");
     if let Some(dir) = std::env::var_os("DIFFUSER_LOOPBACK_RECEIPT") {

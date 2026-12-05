@@ -580,7 +580,7 @@ async fn cuda_route_cleanup_failure_keeps_job_and_assignment_held() {
     let release_finished = wall_now().unwrap();
     assert_eq!(status, StatusCode::ACCEPTED,
         "POST {release_path}: {release}; source {source_sequence}, issued {issued_at}, expires {expires_at}, request [{release_started}, {release_finished}]");
-    assert_eq!(release["state"], "draining");
+    assert_eq!(release["state"], crate::error_catalog::DRAINING);
     let (status, after_release) = f.client.call("GET", &job_path, "", Value::Null).await;
     let get_finished = wall_now().unwrap();
     assert_eq!(status, StatusCode::OK,

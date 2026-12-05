@@ -57,3 +57,14 @@ All six leads identified during the full high-effort pass were remediated and in
 - **Auditor**: Codex Luna (`gpt-6-luna`, `reasoning effort: high`), 2-iteration delta verification.
 - **Closed findings**: Loopback idle-connection thread exhaustion (replaced unbounded `ThreadingMixIn` with `BoundedHTTPServer` enforcing a bounded concurrency semaphore and finite socket read timeout with slot release on all completion/error paths).
 - **Result**: `CLEAN_PASS` (`0` open confirmed findings, `0` open `needs_validation`, `35/35` gamer-idle tests passing in isolated `bwrap` sandbox, both Node validators exit `0`).
+
+## v0.3.0 Smart Routing, Retention, and CI Delta Audit (2026-12-05)
+
+- **Scope**: Public mirror delta (`src/cosp/fleet.rs` terminal job history retention cap `max_terminal_job_history_rows`, smart VRAM and latency aware routing `min_vram_mb` / `required_vram_bytes`, per-(worker, capability) EWMA latency scoring, `routing_reason` SQLite migration and persistence; `.github/workflows/ci.yml`; `adapters/colab/tests/test_colab_adapters.py`; catalog literal reconciliation in `src/bin/lanes_ctl_operator/mod.rs`, `src/cosp/la_*.rs`, `src/cosp/sdk_cpu_loopback.rs`; `CHANGELOG.md`; `docs/TEST-FIXTURES.md`).
+- **Auditor**: Codex Luna (`gpt-6-luna`, `reasoning effort: high`).
+- **Verified controls**:
+  - Terminal job retention defaults to 5,000 rows, rejects non-positive caps, prunes only terminal states inside the completion transaction, and protects active and just-finished jobs.
+  - VRAM hints max-combine with saturating MiB conversion, enforce scoped token VRAM ceilings, validate exact pinned GPU live samples, and enforce `status=active`, `operator_drained=0`, and quarantine filters prior to ranking.
+  - EWMA latency map updates only on successful admin-enrolled `(worker_id, capability)` dispatch; `routing_reason` migration uses static SQL and bound parameters while preserving actor/project read scoping.
+  - GitHub Actions CI enforces `contents: read`, `persist-credentials: false`, fixed offline commands, and zero secrets.
+- **Result**: `0` confirmed vulnerabilities (`0` Critical/High/Medium/Low), `2` deployment-context `needs_validation` notes (no severity: worker admin bearer host isolation and loopback `/health` reachability), `2` prior leads confirmed rejected (`fleet.job-history-unbounded-retention`, `fleet.pinned-gpu-aggregate-live-vram`), `11/11` coverage units accounted for, both Node validators exit `0` (`PASS: 4 findings valid`, `PASS: 11 coverage units valid`), and `31/31` fleet Rust tests + `125/125` Python adapter unit tests (`38` NUC 140T + `35` gamer-idle + `52` offline Colab) passing.

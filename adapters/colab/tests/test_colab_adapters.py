@@ -138,6 +138,8 @@ elif action == "new":
     tracked[name] = {"name": name}
     save(config, tracked)
     guest(name).mkdir(parents=True)
+    if options.get("new_hang"):
+        time.sleep(30)
     if options.get("new_fail"):
         sys.exit(3)
 elif action == "exec":
@@ -163,15 +165,31 @@ elif action == "exec":
 elif action == "upload":
     assert args[1] == "-s" and args[2] in owned, args
     assert args[4].startswith("content/"), args
+    assert Path(args[3]).stat().st_mode & 0o777 == 0o600, args
     shutil.copyfile(args[3], guest(args[2]) / args[4][8:])
+    if options.get("upload_hang"):
+        time.sleep(30)
+    if options.get("upload_fail"):
+        sys.exit(6)
 elif action == "download":
     assert args[1] == "-s" and args[2] in owned, args
     assert args[3].startswith("content/"), args
     source = guest(args[2]) / args[3][8:]
+    if "expected_download_limits" in options:
+        import resource
+        expected = options["expected_download_limits"][args[3][8:]]
+        assert resource.getrlimit(resource.RLIMIT_FSIZE) == (expected, expected)
     if options.get("corrupt_download"):
         Path(args[4]).write_bytes(b"x" * source.stat().st_size)
     else:
-        shutil.copyfile(source, args[4])
+        # A buffered stream avoids sendfile's extra write attempt at the exact
+        # RLIMIT_FSIZE boundary, which would fail even for a valid download.
+        with source.open("rb") as src, Path(args[4]).open("wb") as dest:
+            shutil.copyfileobj(src, dest)
+    if options.get("download_hang"):
+        time.sleep(30)
+    if options.get("download_fail"):
+        sys.exit(7)
 elif action == "stop":
     assert args[1] == "-s" and args[2] not in options.get("foreign", {}), args
     (root / "stopped").touch()
@@ -260,13 +278,23 @@ class ColabAdaptersTest(unittest.TestCase):
         directory = self.state_root / result["lane_id"]
         self.assertFalse((directory / "active_intent.json").exists())
         self.assertEqual(list(directory.glob("seat-*.intent.json")), [])
+        self.assertFalse((directory / "quarantine.json").exists())
+        # Check the mock provider and CLI store independently of the receipt.
+        self.assertEqual(json.loads((self.fixture / "live.json").read_text()), {})
+        self.assertEqual(json.loads((self.state_root / "_account/cli-sessions.json").read_text()), {})
 
     def test_pay_is_refused_at_subprocess_boundary(self):
         engine = Engine(colab_l4.CONFIG, self.bin, self.state_root)
-        for args in (["pay"], ["usage", "pay"], ["status", "--", "pay"]):
-            with self.subTest(args=args), self.assertRaisesRegex(Refusal, "^purchase_forbidden$"):
-                engine.run_cli(args, time.monotonic() + 1, lambda: False)
+        with patch("engine.subprocess.Popen") as spawn:
+            for args in (["pay"], ["usage", "pay"], ["status", "--", "pay"]):
+                with self.subTest(args=args), self.assertRaisesRegex(Refusal, "^purchase_forbidden$"):
+                    engine.run_cli(args, time.monotonic() + 1, lambda: False)
+            spawn.assert_not_called()
+        for lane in ("l4", "train"):
+            self.assertEqual(self.invoke({"action": "pay"}, lane)["error"], "invalid_action")
+        self.assertEqual(self.worker_request({"action": "pay"})["error"], "invalid_action")
         self.assertEqual(self.calls(), [])
+        self.assertFalse(self.state_root.exists())
 
     def test_low_balance_and_unavailable_usage_block_allocation(self):
         for options, error in (
@@ -309,6 +337,37 @@ class ColabAdaptersTest(unittest.TestCase):
                 self.assertTrue(self.invoke(
                     {"action": "probe", "max_cu": cap, "timeout_secs": walltime}, lane,
                 )["ok"])
+
+    def test_generic_floor_and_custom_job_budget_boundaries(self):
+        flags = ("--min-cu-floor", "200", "--max-cu", "5")
+        self.options(before="199.999999")
+        result = self.worker_request({"action": "probe"}, "gpu", "T4", *flags)
+        self.assertEqual(result["error"], "cu_below_floor")
+        self.assertEqual(self.actions(), ["usage"])
+        offset = len(self.calls())
+        result = self.worker_request({"action": "probe", "max_cu": 5.000001}, "gpu", "T4", *flags)
+        self.assertEqual(result["error"], "invalid_max_cu")
+        self.assertEqual(self.calls()[offset:], [])
+        for budget, after, delta, expected_error in (
+            (None, "195", 5, None),
+            (None, "194.999999", 5.000001, "cu_budget_exceeded"),
+            (2.5, "197.5", 2.5, None),
+            (2.5, "197.499999", 2.500001, "cu_budget_exceeded"),
+        ):
+            with self.subTest(budget=budget, after=after):
+                self.options(before="200", after=after)
+                request = {"action": "exec", "command": "printf result"}
+                if budget is not None:
+                    request["max_cu"] = budget
+                result = self.worker_request(request, "gpu", "T4", *flags)
+                self.assertEqual(result["cu_before"], 200)
+                self.assertEqual(result["cu_delta"], delta)
+                self.assertEqual(result["max_cu"], 5 if budget is None else budget)
+                self.assertEqual(result["ok"], expected_error is None, result)
+                self.assertEqual(result.get("error"), expected_error)
+                if expected_error:
+                    self.assertNotIn("stdout", result)
+                self.assert_clean(result)
 
     def test_train_is_parked_until_literal_owner_go_and_forbids_l4_t4(self):
         health = self.invoke({"action": "health"}, "train")
@@ -391,6 +450,42 @@ class ColabAdaptersTest(unittest.TestCase):
                 result = self.invoke({"action": "exec", "command": command, "timeout_secs": timeout})
                 self.assertFalse(result["ok"], result)
                 self.assertEqual(result["error"], error)
+                self.assert_clean(result)
+
+    def test_partial_allocation_and_transfer_failures_leave_no_sessions(self):
+        root = self.l4 / "artifacts"
+        root.mkdir(parents=True)
+        (root / "input").write_bytes(b"input")
+        output = root / "output"
+        output.write_bytes(b"previous")
+        for fault, phase, error in (
+            ("new_hang", "new", "timeout"),
+            ("upload_fail", "upload", "artifact_upload_failed"),
+            ("upload_hang", "upload", "timeout"),
+            ("download_fail", "download", "artifact_download_failed"),
+            ("download_hang", "download", "timeout"),
+        ):
+            with self.subTest(fault=fault):
+                self.options(**{fault: True})
+                offset = len(self.calls())
+                result = self.invoke({
+                    "action": "exec", "command": "cp input output",
+                    "files_in": [{"local": "input", "remote": "input"}],
+                    "files_out": [{"local": "output", "remote": "output"}],
+                    "timeout_secs": 2 if fault.endswith("hang") else 180,
+                })
+                self.assertFalse(result["ok"], result)
+                self.assertEqual(result["error"], error)
+                calls = self.calls()[offset:]
+                self.assertEqual([call[0] for call in calls].count(phase), 1)
+                if phase != "download":
+                    self.assertNotIn("download", [call[0] for call in calls])
+                self.assertEqual(output.read_bytes(), b"previous")
+                self.assertEqual(list(root.glob(".download-*")), [])
+                for call in calls:
+                    if call[0] in ("upload", "download"):
+                        staged = Path(call[3] if call[0] == "upload" else call[4])
+                        self.assertFalse(staged.parent.exists())
                 self.assert_clean(result)
 
     def test_cu_overage_and_missing_post_job_usage_cannot_report_success(self):
@@ -733,6 +828,75 @@ class ColabAdaptersTest(unittest.TestCase):
         result = self.worker_request({"action": "exec", "command": "true", "files_out": [{}] * 5})
         self.assertEqual(result["error"], "invalid_files_out")
         self.assertEqual(self.calls(), [])
+
+    def test_four_files_and_exact_byte_limits_in_each_direction(self):
+        root = self.l4 / "artifacts"
+        root.mkdir(parents=True)
+        sizes = (1, 1, 64 * 1024**2, 64 * 1024**2 - 2)
+        files_in = []
+        files_out = []
+        commands = []
+        for index, size in enumerate(sizes):
+            source = f"source-{index}"
+            target = f"target-{index}"
+            with (root / source).open("wb") as stream:
+                stream.truncate(size)
+            (root / target).write_bytes(b"previous")
+            (root / target).chmod(0o666)
+            files_in.append({"local": source, "remote": source})
+            files_out.append({"local": target, "remote": target})
+            commands.append(f"mv {source} {target}")
+        self.options(expected_download_limits={
+            "target-0": 64 * 1024**2, "target-1": 64 * 1024**2,
+            "target-2": 64 * 1024**2, "target-3": 64 * 1024**2 - 2,
+        })
+        result = self.invoke({"action": "exec", "command": " && ".join(commands),
+                              "files_in": files_in, "files_out": files_out})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.actions().count("upload"), 4)
+        self.assertEqual(self.actions().count("download"), 4)
+        self.assertEqual([entry["bytes"] for entry in result["files_out"]], list(sizes))
+        for index, size in enumerate(sizes):
+            target = root / f"target-{index}"
+            self.assertEqual(target.stat().st_size, size)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        self.assert_clean(result)
+
+    def test_five_well_formed_files_refused_before_cli_in_both_directions(self):
+        root = self.l4 / "artifacts"
+        root.mkdir(parents=True)
+        files = [{"local": f"file-{i}", "remote": f"file-{i}"} for i in range(5)]
+        for item in files:
+            (root / item["local"]).touch()
+        for field in ("files_in", "files_out"):
+            with self.subTest(field=field):
+                result = self.invoke({"action": "exec", "command": "true", field: files})
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], f"invalid_{field}")
+        self.assertEqual(self.calls(), [])
+
+    def test_real_total_upload_and_download_byte_limits_reject_one_extra_byte(self):
+        root = self.l4 / "artifacts"
+        root.mkdir(parents=True)
+        files = [{"local": name, "remote": name} for name in ("first", "second", "third")]
+        for item, size in zip(files, (64 * 1024**2, 64 * 1024**2, 1)):
+            with (root / item["local"]).open("wb") as stream:
+                stream.truncate(size)
+        result = self.invoke({"action": "exec", "command": "true", "files_in": files})
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "artifact_size_limit")
+        self.assertEqual(self.calls(), [])
+        for command in (
+            "truncate -s 67108865 first; touch second third",
+            "truncate -s 67108864 first second; truncate -s 1 third",
+        ):
+            with self.subTest(command=command):
+                offset = len(self.calls())
+                result = self.invoke({"action": "exec", "command": command, "files_out": files})
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], "guest_artifact_invalid")
+                self.assertNotIn("download", [call[0] for call in self.calls()[offset:]])
+                self.assert_clean(result)
 
     def test_guest_symlink_and_corrupt_download_keep_previous_artifact(self):
         root = self.state_root / "gpu" / "artifacts"
