@@ -4104,18 +4104,18 @@ mod tests {
         let (root, state, auth) = routing_fixture(
             "routing-exclusions",
             &[
-                ("a15-rtx4060-01", 24000),
+                ("worker-gpu-a", 24000),
                 ("quarantine", 22000),
                 ("offline", 20000),
                 ("stale", 18000),
                 ("wrong-capability", 16000),
                 ("operator-drained", 14000),
-                ("echo", 12000),
-                ("warp", 8000),
-                ("runpod-gpu", 24000),
+                ("worker-gpu-b", 12000),
+                ("worker-gpu-c", 8000),
+                ("cloud-gpu", 24000),
             ],
         );
-        set_worker_accepting_inner(&state, "a15-rtx4060-01", false).unwrap();
+        set_worker_accepting_inner(&state, "worker-gpu-a", false).unwrap();
         state
             .db
             .lock()
@@ -4130,19 +4130,19 @@ mod tests {
             .unwrap();
         let base = json!({"capability":"render"});
         assert_eq!(
-            routing_job(&state, &auth, "echo", base.clone()).worker_id,
-            "echo"
+            routing_job(&state, &auth, "worker-gpu-b", base.clone()).worker_id,
+            "worker-gpu-b"
         );
-        set_worker_accepting_inner(&state, "echo", false).unwrap();
+        set_worker_accepting_inner(&state, "worker-gpu-b", false).unwrap();
         assert_eq!(
-            routing_job(&state, &auth, "warp", base.clone()).worker_id,
-            "warp"
+            routing_job(&state, &auth, "worker-gpu-c", base.clone()).worker_id,
+            "worker-gpu-c"
         );
         // An active worker can also be excluded by external GPU load.
-        routing_telemetry(&state, "warp", Some(8000), Some(95));
+        routing_telemetry(&state, "worker-gpu-c", Some(8000), Some(95));
         assert_eq!(
             routing_job(&state, &auth, "cloud", base).worker_id,
-            "runpod-gpu"
+            "cloud-gpu"
         );
         drop(state);
         fs::remove_dir_all(root).unwrap();
@@ -4153,46 +4153,46 @@ mod tests {
         let (root, state, auth) = routing_fixture(
             "routing-vram",
             &[
-                ("echo", 12000),
-                ("warp", 8000),
-                ("nuc-140t", 16000),
-                ("runpod-gpu", 24000),
+                ("worker-gpu-b", 12000),
+                ("worker-gpu-c", 8000),
+                ("worker-igpu", 16000),
+                ("cloud-gpu", 24000),
             ],
         );
-        routing_telemetry(&state, "echo", Some(2000), Some(0));
-        routing_telemetry(&state, "warp", Some(7500), Some(1));
-        routing_telemetry(&state, "nuc-140t", Some(1000), Some(0));
+        routing_telemetry(&state, "worker-gpu-b", Some(2000), Some(0));
+        routing_telemetry(&state, "worker-gpu-c", Some(7500), Some(1));
+        routing_telemetry(&state, "worker-igpu", Some(1000), Some(0));
         let small = routing_job(
             &state,
             &auth,
             "small",
             json!({"capability":"render","min_vram_mb":6000}),
         );
-        assert_eq!(small.worker_id, "warp");
+        assert_eq!(small.worker_id, "worker-gpu-c");
         assert_eq!(small.min_vram_bytes, 6000 * VRAM_MIB);
         // Absent telemetry falls back to accounting memory, not zero.
-        routing_telemetry(&state, "nuc-140t", None, None);
+        routing_telemetry(&state, "worker-igpu", None, None);
         let req = json!({"capability":"render","min_vram_mb":9000,
             "required_vram_bytes":10000 * VRAM_MIB,"min_vram_bytes":9500 * VRAM_MIB});
         let large = routing_job(&state, &auth, "large", req.clone());
-        assert_eq!(large.worker_id, "nuc-140t");
+        assert_eq!(large.worker_id, "worker-igpu");
         assert_eq!(large.min_vram_bytes, 10000 * VRAM_MIB);
         let reserved: i64 = state
             .db
             .lock()
             .unwrap()
             .query_row(
-                "SELECT vram_reserved FROM fleet_workers WHERE worker_id='nuc-140t'",
+                "SELECT vram_reserved FROM fleet_workers WHERE worker_id='worker-igpu'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(reserved as u64, large.min_vram_bytes);
         // Reserved memory is still a hard upper bound even if live telemetry is optimistic.
-        routing_telemetry(&state, "nuc-140t", Some(16000), Some(0));
+        routing_telemetry(&state, "worker-igpu", Some(16000), Some(0));
         assert_eq!(
             routing_job(&state, &auth, "cloud", req.clone()).worker_id,
-            "runpod-gpu"
+            "cloud-gpu"
         );
         let mut limited = auth.clone();
         limited.max_vram_bytes = 9999 * VRAM_MIB;
